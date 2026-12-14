@@ -72,6 +72,13 @@ Download `ToneMatch.html` from the [latest release](https://github.com/DonnyWeij
    or performance-only target there are no retries. Hardware support may vary by firmware and loaded effect.
 5. The report covers the last full send. Editing the settings clears it. An unsolicited changed parameter
    message from the selected Stage can disable live sending. Save on the Stage to keep the tone.
+6. **Live bijsturen** asks the rig name again before a write when the last check is more than 2 s old, and only
+   the input the rig was confirmed on may answer; another rig, no answer or a refused MIDI message stops live
+   sending. Turn on **UI to MIDI** on the Stage so it also reports a footswitch rig change right away. When the
+   Stage gives no rig names (position or performance-name check), loading a rig needs the Stage's own performance
+   and slot messages, so UI to MIDI must be on, and live sending is not offered: the app cannot ask which slot is
+   active. The status after **Laad gekozen rig** says how the rig
+   was checked, and warns when the rig name is used more than once.
 
 **Line 6 AMPLIFi FX100**
 
@@ -89,6 +96,10 @@ Download `ToneMatch.html` from the [latest release](https://github.com/DonnyWeij
 5. While the report is current, ToneMatch checks FX100 parameter events and rereads the live tone every eight
    seconds. A change to a checked control, tone or model invalidates the report and pauses live edits.
    Use **Lees toon** to refresh before resuming. Local edits and disconnects end the check.
+6. During **Live bijsturen** after that, ToneMatch reads the live tone again before a write when the last read is
+   more than 1.5 s old, checked again when the write leaves the queue, and every 5 s while idle. Another tone, amp
+   or effect model, or a delay in another FX slot pauses live edits before anything is written; so does a parameter
+   event with a value other than the one ToneMatch sent last (or in the last 3 s).
 
 If the FX100 doesn't connect or a setting isn't confirmed, open an issue with the text from **Bluetooth-log**.
 

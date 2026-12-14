@@ -35,6 +35,12 @@ export function fxParam(t: Tone | null, block: string, name: string): Param | un
 }
 
 /** The settings to send for the current knobs; `only` limits it to one ToneMatch key (live changes). */
+/** A ToneMatch knob (0-10) as an FX100 value (0-1); null when the knob holds no finite number in that range, so a
+ *  damaged saved tone never becomes NaN on the device. */
+export function fxScaled(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10 ? Math.round(v * 100) / 1000 : null;
+}
+
 export function fxPlan(
   t: Tone | null,
   vals: Settings,
@@ -55,7 +61,12 @@ export function fxPlan(
       skip.push(label + ' (onverwacht bereik)');
       return;
     }
-    plan.push({ block: 'Amp', param: n, kind: 'f', v: Math.round(vals[key] * 100) / 1000, label });
+    const v = fxScaled(vals[key]);
+    if (v === null) {
+      skip.push(label + ' (ongeldige waarde)');
+      return;
+    }
+    plan.push({ block: 'Amp', param: n, kind: 'f', v, label });
   };
   amp('gain', ['Drive', 'Gain'], 'Drive'); // clean models such as Line6SuperClean call it Gain
   amp('bass', ['Bass'], 'Bass');
@@ -75,14 +86,9 @@ export function fxPlan(
     if (enable && enable.type === 1) {
       plan.push({ block: 'GuitarProc', param: 'FX' + n + 'Enable', kind: 'b', v: !!on[group], label: label + ' aan/uit' });
     }
-    if (mix && mix.type === 3 && (mix.f as number) >= 0 && (mix.f as number) <= 1) {
-      plan.push({
-        block: 'GuitarProc',
-        param: 'FX' + n + 'Mix',
-        kind: 'f',
-        v: Math.round(vals[key] * 100) / 1000,
-        label: label + ' mix',
-      });
+    const v = fxScaled(vals[key]);
+    if (mix && mix.type === 3 && (mix.f as number) >= 0 && (mix.f as number) <= 1 && v !== null) {
+      plan.push({ block: 'GuitarProc', param: 'FX' + n + 'Mix', kind: 'f', v, label: label + ' mix' });
     } else skip.push(label + ' mix');
   };
   fxSlot(['FX1', 'FX2', 'FX3'].find((s) => fxIsDelay(fxBlock(t, s))), 'dly_mix', 'dly', 'Delay');

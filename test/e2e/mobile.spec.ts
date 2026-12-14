@@ -190,7 +190,7 @@ test.describe('demo device', () => {
     await expect(page.locator('#rigList .rigrow')).toHaveCount(5, { timeout: 20_000 });
     await page.click('#rigList [data-p="0:3"]');
     await page.click('#selBtn');
-    await expect(text(page, 'scanSt')).toHaveText('Rig geladen en gecontroleerd: "Demo Crunch". Er is nog niets overschreven.');
+    await expect(text(page, 'scanSt')).toHaveText('Rig geladen en gecontroleerd: "Demo Crunch" (via rignaam). Er is nog niets overschreven.');
     await page.click('#sendBtn');
     await expect(text(page, 'sendStatus')).toContainText('Verstuurd naar "Demo Crunch"');
     await expect(text(page, 'sendStatus')).toContainText('39/39 bevestigd');

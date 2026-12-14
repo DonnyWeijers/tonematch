@@ -36,3 +36,14 @@ export const COMMANDS_ALLOWED: Readonly<Record<number, ReadonlySet<number>>> = {
   [AF.ED]: new Set([AF.GET_VERSION, AF.HANDSHAKE, AF.ED_LOAD_MODEL, AF.ED_SET_PARAM, AF.ED_DIRTY, AF.ED_FBV]),
   [AF.LIB]: new Set([AF.GET_VERSION, AF.GET_SYM_SIZE, AF.GET_SYM, AF.HANDSHAKE, AF.LIB_GET_PRESET]),
 };
+
+/** The parameters ED_SET_PARAM may set, checked at the command choke point as a second line of defence behind the
+ *  plan (plan.ts): the amp's drive and EQ knobs, and the on/off and mix of FX1-4. On/off is 0 or 1, a knob or mix a
+ *  finite number from 0 to 1. */
+export function setParamAllowed(block: string, param: string, kind: 'b' | 'f', v: number | boolean): boolean {
+  const knob = block === 'Amp' && /^(Drive|Gain|Bass|Mid|Middle|Treble|Presence)$/.test(param);
+  const mix = block === 'GuitarProc' && /^FX[1-4]Mix$/.test(param);
+  const enable = block === 'GuitarProc' && /^FX[1-4]Enable$/.test(param);
+  if (kind === 'b') return enable && typeof v === 'boolean';
+  return (knob || mix) && typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+}

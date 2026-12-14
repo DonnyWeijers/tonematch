@@ -1,7 +1,7 @@
 // Kemper Profiler Stage over Web MIDI: ports, NRPN/SysEx parameter writes, rig names, rig scan and diagnosis.
 // ToneMatch only writes to the rig you chose, after checking by its name that it is the active rig.
 
-import { $, $btn, $in, $sel, esc, notifyTop, setStatus, sleep, store } from '../lib/dom.ts';
+import { $, $btn, $in, $sel, esc, notifyTop, setStatus, sleep, store, waitFor } from '../lib/dom.ts';
 import { parameter, query, settings, to14, verify, type Result, type Setting } from './kemper-check.ts';
 import { clearReport, hasReport, showReport } from '../ui/verification.ts';
 import { APP, IOS } from '../lib/env.ts';
@@ -18,7 +18,21 @@ const NOMIDI = IOS
 let access: MIDIAccess | null = null;
 /** True after the chosen rig was loaded and checked: only then do live changes go out. */
 let armed = false;
-let lastSel = 0;
+/** Rig changes the Stage reported on the selected input (program change, CC47, CC50-54), counted whether or not a
+ *  rig is armed: a rig check whose question was out while one came in proves nothing. */
+let rigChanges = 0;
+/** Counts chosen MIDI ports that went away or were replaced: a rig question asked before one of these is void. */
+let linkBreaks = 0;
+/** The rig this app selected last, and until when the Stage's report of it (UI to MIDI) is its echo, not a change. */
+let echo: { perf: number; slot: number; until: number } | null = null;
+const ECHO_MS = 2500;
+async function selectRig(perf: number, slot: number): Promise<void> {
+  const c = 0xb0 | chn();
+  echo = { perf, slot, until: Date.now() + ECHO_MS };
+  out([c, 47, perf]);
+  await sleep(80);
+  out([c, 49 + slot, 1]);
+}
 /** Messages per input during a diagnosis. */
 let seen: Record<string, number> = {};
 let sysHook: ((d: Uint8Array, port: MIDIInput) => void) | null = null;
@@ -59,6 +73,16 @@ function fillPorts(): void {
   if (pi && i.some((p) => p.id === pi)) $sel('inSel').value = pi;
   else if (ki) $sel('inSel').value = ki.id;
   else if (i.length === 1) $sel('inSel').value = i[0].id;
+  // what the Stage said about its position belongs to that input while it stays connected
+  const cur = access.inputs.get($sel('inSel').value);
+  if (!cur || cur.state !== 'connected' || cur.id !== posFrom) {
+    act = { perf: null, slot: null };
+    prePerf = null;
+    posFrom = cur?.state === 'connected' ? cur.id : '';
+  }
+  // a chosen port that went away or was replaced: whatever was asked over it is no longer known to be answered by it
+  const gone = (id: string, ports: MIDIInputMap | MIDIOutputMap): boolean => !!id && ports.get(id)?.state !== 'connected';
+  if (gone(pi, access.inputs) || gone(po, access.outputs) || (pi && pi !== $sel('inSel').value) || (po && po !== $sel('outSel').value)) linkBreaks++;
   if (armed && (pi !== $sel('inSel').value || po !== $sel('outSel').value ||
       access.inputs.get(pi)?.state !== 'connected' || access.outputs.get(po)?.state !== 'connected')) warnChanged('MIDI-poort gewijzigd.');
   listen();
@@ -93,10 +117,17 @@ function onMsg(p: MIDIInput, m: MIDIMessageEvent): void {
       }
     }
   }
-  const rigCC = (d[0] & 0xf0) === 0xb0 && (d[1] === 47 || (d[1] >= 50 && d[1] <= 54 && d[2] > 0));
-  if (sel && armed && ((d[0] & 0xf0) === 0xc0 || (rigCC && (sending || hasReport() || Date.now() - lastSel > 2500)))) {
-    warnChanged('De rig op de Stage is gewijzigd.');
-    setStatus('scanSt', 'De rig op de Stage is gewisseld. Live sturen staat uit tot je opnieuw "Laad gekozen rig" gebruikt.', 'err');
+  const cc = (d[0] & 0xf0) === 0xb0;
+  const rigCC = cc && (d[1] === 47 || (d[1] >= 50 && d[1] <= 54 && d[2] > 0));
+  // the Stage reporting the rig this app just selected (same performance, same slot) is its echo, not a change
+  const own = !!echo && Date.now() < echo.until && cc &&
+    ((d[1] === 47 && d[2] === echo.perf) || (d[1] >= 50 && d[1] <= 54 && d[1] - 49 === echo.slot));
+  if (sel && ((d[0] & 0xf0) === 0xc0 || (rigCC && !own))) {
+    rigChanges++;
+    if (armed) {
+      warnChanged('De rig op de Stage is gewijzigd.');
+      setStatus('scanSt', 'De rig op de Stage is gewisseld. Live sturen staat uit tot je opnieuw "Laad gekozen rig" gebruikt.', 'err');
+    }
   }
   $('mon').textContent = ('[' + p.name + '] ' + hex2(d) + '\n' + $('mon').textContent)
     .split('\n')
@@ -152,16 +183,33 @@ type NameMethod = { key: string; h?: number };
 let nameMethod: NameMethod = store.get('nameMethod', { key: 'rig43', h: 0 });
 const buildReq = (key: string, h: number): number[] => [0xf0, 0, 0x20, 0x33, ...HDR[h], ...NAMEQ[key].b, 0xf7];
 
-/** Reply: the same address back, function code without the 4 (43 -> 03, 47 -> 07). */
-function askString(req: number[], ms = 900): Promise<{ text: string; port: MIDIInput } | null> {
+/** After a rig check got no answer in time, its reply may still come: replies carry no request id, so for this
+ *  long nothing answers the next rig check, and a late reply is dropped. */
+const LATE_REPLY_MS = 3000;
+let checkQuietUntil = 0;
+const swallow = (): void => {};
+/** When the last rig question left and how many rig changes had been reported then: a confirmation counts from
+ *  when it was asked (the Stage may have answered from an older state), and only if no change came in and the link
+ *  held meanwhile. */
+let asked = { at: 0, changes: 0, breaks: 0 };
+
+/** Reply: the same address back, function code without the 4 (43 -> 03, 47 -> 07). `check`: a rig check, which
+ *  must never take the late answer to an earlier one. */
+async function askString(req: number[], ms = 900, check = false): Promise<{ text: string; port: MIDIInput } | null> {
   const fn = req[6] & 0x0f;
   const addr = req.slice(7, req.length - 1);
+  if (check && checkQuietUntil > Date.now()) await sleep(checkQuietUntil - Date.now());
   return new Promise((resolve) => {
+    // a timeout or failure clears only this request's handler, never one a later request installed
     const t = setTimeout(() => {
-      sysHook = null;
+      if (sysHook === hook) sysHook = null;
+      // any question may still be answered late, also a diagnosis probe: the next rig check waits it out
+      checkQuietUntil = Date.now() + LATE_REPLY_MS;
+      if (!sysHook) sysHook = swallow;
+      setTimeout(() => { if (sysHook === swallow) sysHook = null; }, LATE_REPLY_MS);
       resolve(null);
     }, ms);
-    sysHook = (d, p) => {
+    const hook = (d: Uint8Array, p: MIDIInput): void => {
       if (d[1] === 0 && d[2] === 0x20 && d[3] === 0x33 && d[6] === fn && addr.every((b, k) => d[7 + k] === b)) {
         clearTimeout(t);
         sysHook = null;
@@ -170,13 +218,15 @@ function askString(req: number[], ms = 900): Promise<{ text: string; port: MIDII
         resolve({ text: String.fromCharCode(...d.slice(st, e < 0 ? d.length - 1 : e)), port: p });
       }
     };
+    sysHook = hook;
+    asked = { at: Date.now(), changes: rigChanges, breaks: linkBreaks };
     try {
       out(req);
     } catch (e) {
       const err = e as Error;
       lastSendErr = err.name + ': ' + err.message;
       clearTimeout(t);
-      sysHook = null;
+      if (sysHook === hook) sysHook = null;
       resolve(null);
     }
   });
@@ -184,23 +234,49 @@ function askString(req: number[], ms = 900): Promise<{ text: string; port: MIDII
 
 // Position from what the Stage reports itself: CC47 = performance (may only be a preselect), CC50-54 = slot loaded
 let prePerf: number | null = null;
+let posFrom = '';
 let act: { perf: number | null; slot: number | null } = { perf: null, slot: null };
 const posLabel = (pf: number, sl: number): string => `Performance ${pf + 1}, slot ${sl}`;
+/** The Stage reported a rig change by itself at least once (UI to MIDI is on). */
+let sawRigMsg = false;
 function trackPos(d: Uint8Array): void {
   if ((d[0] & 0xf0) !== 0xb0) return;
   if (d[1] === 47 && d[2] < 125) prePerf = d[2];
   if (d[1] >= 50 && d[1] <= 54 && d[2] > 0 && prePerf != null) {
     act = { perf: prePerf, slot: d[1] - 49 };
+    sawRigMsg = true;
     notifyTop();
   }
 }
 
+/** The rig ToneMatch last confirmed, when, and how (shown to the user). Live writes re-check it (#40). */
+let confirmed: { name: string; at: number; level: string; input: MIDIInput | undefined; output: string } | null = null;
+/** Position and performance-name checks cannot tell the slot from the name: they need the Stage's own slot message. */
+const needsSlotMessage = (): boolean => nameMethod.key === 'pos' || nameMethod.key === 'perf47';
+
+/** How the active rig is confirmed, in words. */
+function confirmLevel(name: string, current: boolean): string {
+  if (nameMethod.key === 'pos') return 'positie, gemeld door de Stage';
+  if (nameMethod.key === 'perf47') return current ? 'performancenaam (slot niet te controleren)' : 'performancenaam en slotbericht van de Stage';
+  const how = nameMethod.key === 'slot47' ? 'slotnaam' : 'rignaam';
+  return rigs.filter((r) => r.name === name).length > 1 ? how + ', maar die naam komt vaker voor: geef de rig een unieke naam' : how;
+}
+
 async function getRigName(): Promise<string | null> {
-  if (nameMethod.key === 'pos') return act.perf != null ? posLabel(act.perf, act.slot as number) : null;
-  const r = await askString(buildReq(nameMethod.key, nameMethod.h ?? 0));
-  if (r && r.port && r.port.id !== $sel('inSel').value) $sel('inSel').value = r.port.id;
+  if (nameMethod.key === 'pos') {
+    asked = { at: Date.now(), changes: rigChanges, breaks: linkBreaks };
+    return act.perf != null ? posLabel(act.perf, act.slot as number) : null;
+  }
+  const r = await askString(buildReq(nameMethod.key, nameMethod.h ?? 0), 900, true);
+  // a scan takes the input that answers; a pinned check (load, live, send) never changes the chosen input
+  if (r && r.port && !pinned && r.port.id !== $sel('inSel').value) $sel('inSel').value = r.port.id;
+  if (r && rigChanges !== asked.changes) throw new Error(RIG_CHANGED);
+  if (r && linkBreaks !== asked.breaks) throw new Error(LINK_BROKEN);
   return r ? r.text : null;
 }
+const RIG_CHANGED = 'De Stage meldde een rigwissel terwijl de app de rig controleerde. Er is niets verstuurd.';
+const CHECK_BUSY = 'De vorige rigcontrole loopt nog. Probeer het zo opnieuw.';
+const LINK_BROKEN = 'De MIDI-verbinding viel weg terwijl de app de rig controleerde. Er is niets verstuurd.';
 
 /** Loads the rig you chose and checks it by its name. */
 async function prepareTarget(): Promise<string> {
@@ -212,22 +288,39 @@ async function prepareTarget(): Promise<string> {
     );
   }
   armed = false;
+  // The rig list stays usable while a rig loads: a rig, port or channel chosen meanwhile is not the one checked here.
+  const choice = (): string => ['rigSel', 'inSel', 'outSel', 'ch', 'proto'].map((id) => $in(id).value).join('|');
+  const chosen = choice();
+  // only the selected input may confirm the rig: another device answering with the same name proves nothing
+  const input = access.inputs.get($sel('inSel').value);
+  if (!input) throw new Error('Kies de MIDI-ingang van de Stage, of gebruik "Diagnose" bij Verbinding.');
   let want: string | null | undefined = null;
   if (v !== 'current') {
     const [pf, sl] = v.split(':').map(Number);
     want = rigs.find((r) => r.perf === pf && r.slot === sl)?.name;
-    const c = 0xb0 | chn();
-    out([c, 47, pf]);
-    await sleep(80);
-    out([c, 49 + sl, 1]);
-    lastSel = Date.now();
-    if (nameMethod.key === 'pos') {
-      act = { perf: pf, slot: sl };
-      want = posLabel(pf, sl);
+    // The position must come from the Stage itself: forget what it said before (also a performance it announced
+    // without a slot), then select.
+    if (needsSlotMessage()) {
+      act = { perf: null, slot: null };
+      prePerf = null;
     }
+    await selectRig(pf, sl);
     await sleep(700);
+    if (needsSlotMessage() && (act.perf !== pf || act.slot !== sl)) {
+      throw new Error(
+        'De Stage meldde niet dat hij ' + posLabel(pf, sl) + ' laadde, dus de rig is niet te controleren. Zet op de Stage UI to MIDI aan. Er is niets verstuurd.',
+      );
+    }
+    if (nameMethod.key === 'pos') want = posLabel(pf, sl);
   }
-  const n = await getRigName();
+  const was = pinned;
+  pinned = input;
+  let n: string | null;
+  try {
+    n = await getRigName();
+  } finally {
+    pinned = was;
+  }
   if (n == null && nameMethod.key === 'pos') {
     throw new Error(
       'De app weet nog niet welke rig actief is. Kies een rig uit de lijst, of wissel eenmaal van rig op de Stage zelf (met UI to MIDI aan).',
@@ -239,10 +332,101 @@ async function prepareTarget(): Promise<string> {
     );
   }
   if (want != null && n !== want) throw new Error('De actieve rig is "' + n + '", niet "' + want + '". Er is niets verstuurd.');
-  lastSel = Date.now();
+  if (choice() !== chosen) {
+    throw new Error('De rig of MIDI-poort is gewijzigd terwijl de rig laadde. Er is niets verstuurd. Klik opnieuw op "Laad gekozen rig".');
+  }
+  if (needsSlotMessage() && v !== 'current' && (act.perf !== +v.split(':')[0] || act.slot !== +v.split(':')[1])) {
+    throw new Error('De Stage meldde een andere positie terwijl de app de rig controleerde. Er is niets verstuurd.');
+  }
+  confirmed = {
+    name: n, at: asked.at, level: confirmLevel(n, v === 'current'),
+    input, output: $sel('outSel').value,
+  };
   armed = true;
   return n;
 }
+
+// Live writes (#40): the Stage only reports a rig change with UI to MIDI on, so a footswitch change could otherwise
+// go unnoticed. A live write waits until the active rig was confirmed less than CONFIRM_MS ago; if not, the rig name
+// is asked first, on the input the rig was confirmed on, and another name or no answer stops live editing. Writes
+// that arrive meanwhile are held, the newest value per parameter. With the position or performance-name methods the
+// app cannot ask the Stage which slot is active, so live editing is not offered there.
+const CONFIRM_MS = 2000;
+const heldWrites = new Map<number, { page: number; num: number; x: number }>();
+let confirmingLive = false;
+const LIVE_NEEDS_NAME = 'Live sturen kan alleen als de app de rignaam kan uitlezen. Zonder rignaam stuur je met "Stuur naar rig": dat controleert eerst de positie.';
+
+function liveWrite(page: number, num: number, x: number): void {
+  if (!armed || busy || !$in('live').checked) return;
+  if (needsSlotMessage()) {
+    $in('live').checked = false;
+    heldWrites.clear();
+    setStatus('scanSt', LIVE_NEEDS_NAME, 'err');
+    return;
+  }
+  heldWrites.set(address(page, num), { page, num, x });
+  void flushLiveWrites();
+}
+
+async function flushLiveWrites(): Promise<void> {
+  if (confirmingLive) return; // the running check sends the held writes
+  if (!confirmed || Date.now() - confirmed.at > CONFIRM_MS) {
+    confirmingLive = true;
+    let ok = false;
+    try {
+      ok = await reconfirm();
+    } finally {
+      confirmingLive = false;
+    }
+    if (!ok) {
+      heldWrites.clear();
+      return;
+    }
+  }
+  // live editing may have been switched off, or a send or scan started, while the Stage answered
+  if (!armed || busy || !$in('live').checked) {
+    heldWrites.clear();
+    return;
+  }
+  const writes = [...heldWrites.values()];
+  heldWrites.clear();
+  try {
+    for (const w of writes) write(w.page, w.num, w.x);
+  } catch (e) {
+    warnChanged('Live sturen gestopt: ' + (e as Error).message);
+  }
+}
+
+async function reconfirm(): Promise<boolean> {
+  const c = confirmed;
+  if (!c) return false;
+  // only the Stage the rig was confirmed on may answer, on the same output
+  if (!c.input || c.input.state !== 'connected' || $sel('outSel').value !== c.output) {
+    warnChanged('De MIDI-verbinding met de Stage is veranderd.');
+    return false;
+  }
+  pinned = c.input;
+  let n: string | null;
+  try {
+    n = await getRigName();
+  } catch (e) {
+    warnChanged((e as Error).message);
+    return false;
+  } finally {
+    if (!sending) pinned = undefined;
+  }
+  if (!armed || busy) return false;
+  if (n !== c.name) {
+    warnChanged(n == null ? 'De Stage antwoordde niet op de controle van de rig.' : 'De actieve rig is nu "' + n + '", niet "' + c.name + '".');
+    return false;
+  }
+  c.at = asked.at;
+  return true;
+}
+
+/** A send, scan, diagnosis or rig choice starts only when a live rig check is done: they share one reply handler.
+ *  False if it is still running after 3 s: then the action does not start. */
+const liveCheckDone = (): Promise<boolean> => waitFor(() => !confirmingLive, 3000);
 
 let busy = false;
 let sending = false;
@@ -311,6 +495,7 @@ async function sendAll(): Promise<void> {
   if (busy) return;
   busy = sending = true;
   armed = false;
+  heldWrites.clear();
   clearCheck();
   const controls = ['devSel', 'rigSel', 'inSel', 'outSel', 'proto', 'ch', 'sendBtn', 'midiBtn', 'testBtn', 'scanBtn', 'selBtn', 'cat', 'gtr', 'live', 'saveBtn'];
   const restore = controls.map(id => {
@@ -321,15 +506,18 @@ async function sendAll(): Promise<void> {
   });
   const locked = [$('groups'), $('catChips'), $('gtrChips'), $('goBtn').closest('section')!, $('rigList')];
   for (const element of locked) element.inert = true;
+  // the target, ports and tone of the click: taken before waiting, since a port change can still move the
+  // (locked) port choices while the send waits for a running live check
+  const route = () => ['devSel', 'rigSel', 'inSel', 'outSel', 'proto', 'ch'].map(id => $in(id).value).join('|');
+  const original = route();
+  const output = access?.outputs.get($sel('outSel').value);
+  const input = access?.inputs.get($sel('inSel').value);
+  const plan = settings(pageOf, vals, on);
   try {
-    const plan = settings(pageOf, vals, on);
-    const route = () => ['devSel', 'rigSel', 'outSel', 'proto', 'ch'].map(id => $in(id).value).join('|');
-    const original = route();
-    const output = access?.outputs.get($sel('outSel').value);
+    if (!(await liveCheckDone())) throw new Error(CHECK_BUSY);
     pinnedOut = output;
-    pinned = access?.inputs.get($sel('inSel').value);
-    if (!output || !pinned) throw new Error('Kies de MIDI-ingang en -uitgang van de Stage.');
-    const input = pinned;
+    pinned = input;
+    if (!output || !input) throw new Error('Kies de MIDI-ingang en -uitgang van de Stage.');
     const guard = () => {
       if (!armed || original !== route() || access?.inputs.get($sel('inSel').value) !== input ||
           access?.outputs.get($sel('outSel').value) !== output || input.state !== 'connected' || output.state !== 'connected') {
@@ -345,6 +533,7 @@ async function sendAll(): Promise<void> {
       const name = await getRigName();
       guard();
       if (name !== target) throw new Error('De actieve rig is gewijzigd of niet meer te controleren.');
+      if (confirmed) confirmed.at = asked.at;
     };
     for (const item of plan) {
       guard();
@@ -453,10 +642,7 @@ async function scan(): Promise<void> {
   try {
     for (let pf = from; pf <= to && scanning; pf++) {
       for (let sl = 1; sl <= 5 && scanning; sl++) {
-        const c = 0xb0 | chn();
-        out([c, 47, pf]);
-        await sleep(80);
-        out([c, 49 + sl, 1]);
+        await selectRig(pf, sl);
         await sleep(450);
         let n = await getRigName();
         if (n != null && rigs.length && n === rigs[rigs.length - 1].name) {
@@ -581,6 +767,9 @@ async function diagnose(): Promise<void> {
       nameMethod = { key: hit.key, h: hit.h };
       store.set('nameMethod', nameMethod);
       setStatus(st, `Verbinding in twee richtingen werkt. Actieve rig: "${hit.n}" (via ${NAMEQ[hit.key].t}).`, 'ok');
+      add(sawRigMsg || null, sawRigMsg
+        ? 'Rigwissels: de Stage meldt ze zelf (UI to MIDI staat aan).'
+        : 'Rigwissels: nog geen melding van de Stage gezien. Zet op de Stage UI to MIDI aan, dan ziet ToneMatch ook een wissel met een voetschakelaar meteen. Zonder die melding vraagt ToneMatch bij live sturen elke 2 seconden de rignaam opnieuw.');
       return;
     }
     if (i.length) {
@@ -627,21 +816,26 @@ export const kemper: Device = {
   liveKnob: (g, k) => {
     if (!armed || busy) return;
     try {
-      write(pageOf(g), G[g].p[k][0], to14(vals[k]));
+      liveWrite(pageOf(g), G[g].p[k][0], to14(vals[k]));
     } catch {
-      /* no output chosen: live changes are best effort */
+      /* not a valid value: nothing is sent */
     }
   },
   liveSwitch: (g, isOn) => {
     if (!armed || busy) return;
-    try {
-      write(pageOf(g), G[g].sw || 3, isOn ? 1 : 0);
-    } catch {
-      /* no output chosen */
-    }
+    liveWrite(pageOf(g), G[g].sw || 3, isOn ? 1 : 0);
   },
   onLiveToggle: () => {
-    if ($in('live').checked && !armed) {
+    if (!$in('live').checked) {
+      heldWrites.clear();
+      return;
+    }
+    if (needsSlotMessage()) {
+      $in('live').checked = false;
+      setStatus('scanSt', LIVE_NEEDS_NAME, 'err');
+      return;
+    }
+    if (!armed) {
       setStatus('scanSt', 'Live sturen werkt pas nadat je "Laad gekozen rig" of "Stuur naar gekozen rig" hebt gebruikt.', 'err');
     }
   },
@@ -666,10 +860,15 @@ function exclusive(action: () => Promise<void>): () => Promise<void> {
     }
     busy = true;
     armed = false;
+    heldWrites.clear();
     invalidateCheck();
     $btn('sendBtn').disabled = true;
     $sel('devSel').disabled = true;
     try {
+      if (!(await liveCheckDone())) {
+        setStatus('midiStatus', CHECK_BUSY, 'err');
+        return;
+      }
       await action();
     } finally {
       busy = false;
@@ -689,6 +888,7 @@ export function initKemper(): void {
   for (const id of ['rigSel', 'inSel', 'outSel', 'ch', 'proto']) {
     $(id).addEventListener('change', () => { armed = false; invalidateCheck(); });
   }
+  $('inSel').addEventListener('change', () => { act = { perf: null, slot: null }; prePerf = null; posFrom = $sel('inSel').value; });
   $('midiBtn').onclick = exclusive(async () => {
     try {
       access = await navigator.requestMIDIAccess({ sysex: true });
@@ -702,7 +902,7 @@ export function initKemper(): void {
   $('selBtn').onclick = exclusive(async () => {
     try {
       const n = await prepareTarget();
-      setStatus('scanSt', 'Rig geladen en gecontroleerd: "' + n + '". Er is nog niets overschreven.', 'ok');
+      setStatus('scanSt', 'Rig geladen en gecontroleerd: "' + n + '" (via ' + confirmed?.level + '). Er is nog niets overschreven.', 'ok');
     } catch (e) {
       setStatus('scanSt', (e as Error).message, 'err');
     }

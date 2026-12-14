@@ -4,7 +4,7 @@
 import { sleep, waitFor } from '../../lib/dom.ts';
 import { ascii, concat, crc32, fmtVer, hex, le32, pad4, u32, view } from './bytes.ts';
 import { isAmpModel } from './models.ts';
-import { AF, COMMANDS_ALLOWED } from './constants.ts';
+import { AF, COMMANDS_ALLOWED, setParamAllowed } from './constants.ts';
 import { bspParse, RsmcDecoder, rsmc, splitBsp, type RsmcFrame } from './frames.ts';
 import { decodePreset, Records, symNames, symValid, type Param, type Rec, type Tone } from './records.ts';
 import { AfStream, SEG } from './stream.ts';
@@ -28,8 +28,12 @@ interface Service {
   rec: Records;
   lock: Promise<unknown>;
   waiter: ((r: Rec) => void) | null;
-  /** A command timed out: its late reply must not be taken for the next one. */
-  suspect: boolean;
+  /** Replies still due for commands that timed out. Replies come in order and carry no request id, so the next
+   *  `owed` replies belong to those commands and are dropped; a new command waits until they have arrived. */
+  owed: number;
+  /** When the oldest of those replies became overdue: the link is given up LATE_MS later even when no new
+   *  command comes along to notice. */
+  owedSince: number;
   closed: boolean;
 }
 
@@ -38,8 +42,12 @@ export interface SetItem {
   param: string;
   kind: 'b' | 'f';
   v: number | boolean;
+  /** The page's live-editing generation the change was planned in. */
+  gen?: number;
 }
 
+/** How long a command waits for the late replies of commands that timed out before it gives up on the link. */
+const LATE_MS = 10000;
 const OPEN_FAILED =
   'De Bluetooth-verbinding met de FX100 ging niet open. Meestal komt dat doordat (1) de FX100 nog verbonden is met een telefoon of iPad (de FX100 accepteert één bediening tegelijk): sluit daar de AMPLIFi Remote-app of zet Bluetooth op dat apparaat uit; of (2) de browser geen Bluetooth-toestemming heeft (Mac: Systeeminstellingen > Privacy en beveiliging > Bluetooth > Google Chrome aan). Zet daarna de FX100 uit en aan en probeer het opnieuw.';
 const NO_ANSWER_CHECKS =
@@ -69,6 +77,8 @@ export class Amplifi {
   private lastRx = 0;
   private lastAckProgress = 0;
   private outQ: Promise<void> = Promise.resolve();
+  /** Payloads waiting in outQ. */
+  private queued = 0;
   private ed: Service | null = null;
   private lib: Service | null = null;
   private rxBytes = 0;
@@ -252,6 +262,11 @@ export class Amplifi {
 
   private route(svc: Service, rec: Rec): void {
     if (rec.type === 1) {
+      if (svc.owed > 0) {
+        svc.owed--;
+        this.hooks.log('Laat antwoord van de FX100 genegeerd (hoort bij een eerdere opdracht).');
+        return;
+      }
       if (svc.waiter) {
         const w = svc.waiter;
         svc.waiter = null;
@@ -271,7 +286,13 @@ export class Amplifi {
   }
 
   private enqueue(p: Uint8Array): void {
-    this.outQ = this.outQ.then(() => this.sendPayload(p)).catch(() => {});
+    this.queued++;
+    this.outQ = this.outQ.then(() => this.sendPayload(p)).catch(() => {}).finally(() => { this.queued--; });
+  }
+
+  /** Nothing waits in the send queue and the RSMC window has room: a payload enqueued now leaves at once. */
+  private canSendNow(): boolean {
+    return this.queued === 0 && ((this.txSeq - this.peerAck) & 255) < AF.WIN - 1;
   }
 
   /** Never more than the window of 8 frames beyond the last acknowledgement. */
@@ -305,8 +326,25 @@ export class Amplifi {
     return true;
   }
 
-  /** One command at a time per service; replies arrive in order. Resolves null on a timeout. */
-  private call(svc: Service | null, cmd: number, args: Uint8Array = new Uint8Array(0), ms = 4000): Promise<Rec | null> {
+  /** ED_SET_PARAM arguments {block, param, type, value}: only what setParamAllowed() lists. */
+  private setAllowed(svc: Service, args: Uint8Array): boolean {
+    if (svc !== this.ed || args.length !== 16) return false;
+    const d = view(args);
+    const block = this.names[d.getInt32(0, true)] ?? '';
+    const param = this.names[d.getInt32(4, true)] ?? '';
+    const type = d.getInt32(8, true);
+    if (type === 3) {
+      const raw = d.getInt32(12, true);
+      return (raw === 0 || raw === 1) && setParamAllowed(block, param, 'b', raw === 1);
+    }
+    return type === 4 && setParamAllowed(block, param, 'f', d.getFloat32(12, true));
+  }
+
+  /** One command at a time per service; replies arrive in order. Resolves null on a timeout. `ready`: asked right
+   *  before the bytes leave, after every wait (late replies, room to send); false rejects without sending. */
+  private call(
+    svc: Service | null, cmd: number, args: Uint8Array = new Uint8Array(0), ms = 4000, ready?: () => boolean,
+  ): Promise<Rec | null> {
     if (!svc) return Promise.reject(new Error('Niet verbonden met de FX100.'));
     if (!COMMANDS_ALLOWED[svc.aux]?.has(cmd)) {
       return Promise.reject(
@@ -317,25 +355,45 @@ export class Amplifi {
         le32(args) !== this.ids.get('Amp') || !isAmpModel(this.names[le32(args, 4)] ?? ''))) {
       return Promise.reject(new Error('Alleen een bekend versterkermodel in Amp is toegestaan.'));
     }
+    if (cmd === AF.ED_SET_PARAM && !this.setAllowed(svc, args)) {
+      return Promise.reject(new Error('Deze instelling stuurt ToneMatch niet: alleen Drive, EQ en de mix en aan/uit van FX1-4.'));
+    }
     const run = svc.lock.then(async () => {
       if (svc.closed || !this.running) return null;
-      if (svc.suspect) {
-        await sleep(1000); // a late reply to the previous command must not pass for this one
-        svc.suspect = false;
+      if (svc.owed > 0) {
+        // Wait for the late replies; one that takes this long means the FX100 is stuck: start over.
+        if (!(await waitFor(() => svc.owed === 0 || !this.running, LATE_MS))) {
+          this.fail('De FX100 antwoordt te laat. Verbind opnieuw.');
+          return null;
+        }
+        if (!this.running) return null;
+      }
+      const msg = concat(u32(cmd), u32(args.length), args);
+      if (ready) {
+        // every wait comes before the check: room in the stream, then an empty send queue and room in the RSMC
+        // window, so that nothing holds the bytes between the check and the moment they leave
+        if (!(await waitFor(() => !this.running || svc.st.credit() >= msg.length, 10000))) {
+          throw new Error('De FX100 geeft geen ruimte om te sturen; niet verstuurd.');
+        }
+        if (!(await waitFor(() => !this.running || this.canSendNow(), 3000))) {
+          throw new Error('De FX100 bevestigt niets; niet verstuurd.');
+        }
+        if (!this.running) return null;
+        if (!ready()) throw new Error('niet verstuurd: de toon is niet meer bevestigd.');
       }
       let w!: (r: Rec) => void;
       const got = new Promise<Rec>((resolve) => {
         w = resolve;
       });
       svc.waiter = w;
-      if (!(await this.streamWrite(svc, concat(u32(cmd), u32(args.length), args)))) {
+      if (!(await this.streamWrite(svc, msg))) {
         svc.waiter = null;
         return null;
       }
       const r = await Promise.race([got, sleep(ms).then(() => null)]);
       if (!r) {
         svc.waiter = null;
-        svc.suspect = true;
+        if (svc.owed++ === 0) svc.owedSince = Date.now();
       }
       return r;
     });
@@ -350,7 +408,8 @@ export class Amplifi {
       rec: new Records(),
       lock: Promise.resolve(),
       waiter: null,
-      suspect: false,
+      owed: 0,
+      owedSince: 0,
       closed: false,
     });
     const ed = (this.ed = mk(AF.ED));
@@ -466,7 +525,7 @@ export class Amplifi {
   }
 
   /** SetDspModelParam {block, parameter, type, value}: type 3 = on/off, 4 = number. */
-  async setParam(block: string, param: string, kind: 'b' | 'f', v: number | boolean): Promise<boolean> {
+  async setParam(block: string, param: string, kind: 'b' | 'f', v: number | boolean, ready?: () => boolean): Promise<boolean> {
     const s = this.ids.get(block);
     const p = this.ids.get(param);
     if (s == null || p == null) {
@@ -484,12 +543,29 @@ export class Amplifi {
       d.setInt32(8, 4, true);
       d.setFloat32(12, v as number, true);
     }
-    const r = await this.call(this.ed, AF.ED_SET_PARAM, a, 2500);
+    let r: Rec | null;
+    try {
+      r = await this.call(this.ed, AF.ED_SET_PARAM, a, 2500, ready);
+    } catch (e) {
+      this.hooks.log(`${block}.${param}: ${(e as Error).message}`);
+      return false;
+    }
     const ok = !!r && le32(r.data) === 0;
     this.hooks.log(
       `${block}.${param} = ${kind === 'b' ? (v ? 'aan' : 'uit') : (v as number).toFixed(3)}: ${ok ? 'ok' : r ? 'geweigerd (' + le32(r.data) + ')' : 'geen antwoord'}`,
     );
     return ok;
+  }
+
+  /** Asked right before each queued live change leaves, after any wait for late replies or room to send; false
+   *  drops it. The page uses it to check that the tone is still the confirmed one at that moment. */
+  liveCheck: ((it: SetItem) => boolean) | null = null;
+  /** After each queued live change: whether it left (liveCheck said yes) and whether the FX100 confirmed it. */
+  liveDone: ((it: SetItem, sent: boolean, ok: boolean) => void) | null = null;
+
+  /** Drops live changes that were not sent yet. */
+  cancelLive(): void {
+    this.pending.clear();
   }
 
   /** Live changes: only the newest value per knob is sent. */
@@ -504,7 +580,10 @@ export class Amplifi {
       while (this.pending.size && this.ready) {
         const [k, it] = this.pending.entries().next().value as [string, SetItem];
         this.pending.delete(k);
-        await this.setParam(it.block, it.param, it.kind, it.v);
+        const check = this.liveCheck;
+        let sent = !check;
+        const ok = await this.setParam(it.block, it.param, it.kind, it.v, check ? () => (sent = check(it)) : undefined);
+        this.liveDone?.(it, sent, ok);
       }
     } finally {
       this.draining = false;
@@ -515,6 +594,12 @@ export class Amplifi {
     if (!this.running) return;
     for (const s of [this.ed, this.lib]) {
       if (s && s.st.connected && !s.closed) this.enqueue(s.st.heartbeatSeg()); // the FX100 closes a silent stream
+    }
+    for (const s of [this.ed, this.lib]) {
+      if (s && s.owed > 0 && Date.now() - s.owedSince > LATE_MS) {
+        this.fail('De FX100 antwoordt te laat. Verbind opnieuw.');
+        return;
+      }
     }
     const quiet = Date.now() - this.lastRx;
     if (quiet > 2500) this.hb();
