@@ -38,6 +38,8 @@ function fakeApp(): void {
           const a = await sim;
           if (msg.op === 'start') {
             w.__appMidi.refused.clear(); // like MIDIBridge.resumeAll: a new page starts clean
+            if (w.__appMidi.none) return { inputs: [], outputs: [] }; // nothing plugged in
+            if (w.__appMidi.outOnly) return { inputs: [], outputs: list(a.outputs) }; // an output, but nothing comes back
             a.inputs.forEach((p: any) => (p.onmidimessage = (ev: { data: Uint8Array }) => w.__tmMidiIn(p.id, b64(ev.data))));
             return { inputs: list(a.inputs), outputs: list(a.outputs) };
           }
@@ -92,6 +94,34 @@ test('iOS app: Kemper through the app MIDI bridge, and app connection tips', asy
   await page.click('#appLogBtn');
   await expect(page.locator('#appLogStatus')).toHaveText('Gekopieerd (12 regels). Plak het in je foutmelding.');
   expect(await page.evaluate(() => (window as any).__appLog)).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test('iOS app: the Kemper status and diagnosis give no browser advice', async ({ page }) => {
+  // #29: "herstart Chrome" and "naar Chrome" do not apply in the app, and since #65 they also show in the native sheet
+  await page.addInitScript(readFileSync('test/mocks/kemper.js', 'utf8'));
+  await page.addInitScript(fakeApp);
+  await page.addInitScript(SHIM);
+  // nothing plugged in on the first load; after the reload an output only, so nothing can come back
+  await page.addInitScript(() => {
+    const m = (window as any).__appMidi;
+    m.none = sessionStorage.getItem('plugged') !== '1';
+    m.outOnly = !m.none;
+  });
+  const errors = await open(page);
+  await page.click('#midiBtn');
+  await expect(text(page, 'midiStatus')).toContainText('ziet geen enkel MIDI-apparaat');
+  await expect(text(page, 'midiStatus')).toContainText('open de app opnieuw');
+  await expect(text(page, 'midiStatus')).not.toContainText(/Chrome|Edge|browser/i);
+  await page.evaluate(() => sessionStorage.setItem('plugged', '1'));
+  await page.reload();
+  await page.click('#midiBtn');
+  await expect(text(page, 'midiStatus')).toHaveText('Verbonden. Kies de Kemper-uitgang.');
+  await page.click('#testBtn');
+  await expect(text(page, 'diag')).toContainText('Geen Kemper-poort zichtbaar');
+  await expect(text(page, 'diag')).toContainText('CHECKLIST'); // the checklist that line points to
+  await expect(text(page, 'diag')).toContainText('de app helemaal afsluiten en opnieuw openen');
+  await expect(text(page, 'diag')).not.toContainText(/Chrome|Edge/);
   expect(errors).toEqual([]);
 });
 

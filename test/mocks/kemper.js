@@ -2,6 +2,7 @@
 // and switches rigs on CC47 (performance) + CC50-54 (slot). Everything sent is recorded in window.__kemper.sent.
 // A rig change on the Stage itself without any message: set window.__kemper.rig.
 // Rig-name replies: K.nameDelay (ms), K.silent (no reply), K.otherName (the second input answers with this name).
+// K.mute: the Stage sends nothing back at all.
 // K.say(bytes): a message from the Stage. K.failSend: the output refuses every message. K.asked/K.answered: times.
 // K.trace: what the Stage saw and said, for the stress test (Date.now() times): rig-name replies on in1 (asked and
 // answered), parameter writes with the rig they landed on, rig selections, refused messages, unplug/plug, and rig
@@ -14,7 +15,7 @@
   input.onmidimessage = null;
   const reply = (bytes, ms = 5, after) =>
     setTimeout(() => {
-      if (input.state !== 'connected') return; // an unplugged Stage says nothing
+      if (input.state !== 'connected' || K.mute) return; // an unplugged or muted Stage says nothing
       after?.();
       input.onmidimessage && input.onmidimessage({ data: new Uint8Array(bytes) });
     }, ms);
@@ -56,9 +57,9 @@
       if (d[1] === 99) page = d[2];
       if (d[1] === 98) number = d[2];
       if (d[1] === 6) high = d[2];
-      if (d[1] === 38) { set(page, number, high * 128 + d[2]); log({ k: 'write', rig: K.rig }) }
+      if (d[1] === 38) { set(page, number, high * 128 + d[2]); log({ k: 'write', rig: K.rig, pg: page, num: number, v: high * 128 + d[2] }) }
     }
-    if (d[0] === 240 && d[6] === 1) { set(d[8], d[9], d[10] * 128 + d[11]); log({ k: 'write', rig: K.rig }) }
+    if (d[0] === 240 && d[6] === 1) { set(d[8], d[9], d[10] * 128 + d[11]); log({ k: 'write', rig: K.rig, pg: d[8], num: d[9], v: d[10] * 128 + d[11] }) }
     if (d[0] === 240 && d[6] === 65 && d.length === 11) {
       const [pg, num] = d.slice(8, 10);
       if (pg === 10 && num === 4) {

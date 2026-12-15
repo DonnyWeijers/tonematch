@@ -152,6 +152,34 @@ test('Kemper live: a rig change on the Stage without any MIDI message stops live
   expect(after.every((m) => m[0] === 0xf0 && m[6] === 0x43)).toBe(true); // only the rig-name question
 });
 
+test('Kemper diagnosis: a Stage that answers nothing gets the checklist, not the position fallback', async ({ page }) => {
+  test.setTimeout(60_000);
+  const errors = await open(page, { kemper: true });
+  await page.click('#midiBtn');
+  await page.evaluate(() => ((window as any).__kemper.mute = true));
+  await page.click('#testBtn');
+  await expect(text(page, 'midiStatus')).toHaveText('Er komt helemaal niets terug van de Stage. Zie de checklist in de diagnose.', { timeout: 30_000 });
+  await expect(text(page, 'diag')).toContainText('CHECKLIST');
+  await expect(text(page, 'diag')).toContainText('RICHTINGTEST');
+  await expect(text(page, 'diag')).not.toContainText('TERUGVAL');
+  expect((await page.evaluate(() => localStorage.getItem('nameMethod'))) ?? '').not.toContain('pos');
+  expect(errors).toEqual([]);
+});
+
+test('Kemper diagnosis: MIDI comes back but no rig name: the position fallback', async ({ page }) => {
+  test.setTimeout(60_000);
+  const errors = await open(page, { kemper: true });
+  await page.click('#midiBtn');
+  await page.evaluate(() => ((window as any).__kemper.silent = true)); // no rig name
+  await page.click('#testBtn');
+  await expect(text(page, 'diag')).toContainText('rignaam ($43)');
+  await page.evaluate(() => (window as any).__kemper.say([0xb0, 47, 0])); // but the Stage does send MIDI
+  await expect(text(page, 'midiStatus')).toHaveText('Verbinding werkt in twee richtingen. Rignamen zijn niet uit te lezen, dus de app werkt met performance en slot.', { timeout: 30_000 });
+  await expect(text(page, 'diag')).toContainText('TERUGVAL INGESTELD');
+  expect(JSON.parse((await page.evaluate(() => localStorage.getItem('nameMethod')))!)).toEqual({ key: 'pos' });
+  expect(errors).toEqual([]);
+});
+
 /** Kemper connected, the current rig loaded and checked by name, live editing on. */
 async function liveOnCurrentRig(page: import('@playwright/test').Page): Promise<void> {
   await page.click('#midiBtn');
@@ -204,6 +232,34 @@ test('Kemper live: a send waits for a running rig check, so their answers cannot
   const t = await page.evaluate(() => ({ asked: (window as any).__kemper.asked, answered: (window as any).__kemper.answered }));
   expect(t.asked.length).toBeGreaterThan(1);
   expect(t.asked[1]).toBeGreaterThanOrEqual(t.answered[0]); // the send asked only after the live check had its answer
+  expect(errors).toEqual([]);
+});
+
+test('Kemper live: a fast knob drag sends a few writes, the last one with the final value', async ({ page }) => {
+  const errors = await open(page, { kemper: true });
+  await liveOnCurrentRig(page);
+  const t0 = await page.evaluate(() => Date.now());
+  // 40 steps in about 200 ms, as a finger or mouse drag gives them
+  await page.evaluate(async () => {
+    const i = document.getElementById('k_gain') as HTMLInputElement;
+    for (let n = 0; n < 40; n++) {
+      i.value = (2 + n / 10).toFixed(1);
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  });
+  const final = Number(await page.locator('#k_gain').inputValue());
+  const want = nrpn(10, 4, final);
+  const target = want[2][2] * 128 + want[3][2];
+  type W = { k: string; t: number; pg?: number; num?: number; v?: number };
+  const gain = async () => ((await page.evaluate(() => (window as any).__kemper.trace)) as W[]).filter((e) => e.k === 'write' && e.t >= t0 && e.pg === 10 && e.num === 4);
+  await expect.poll(async () => (await gain()).at(-1)?.v).toBe(target);
+  await page.waitForTimeout(300); // nothing older arrives after the final value
+  const writes = await gain();
+  expect(writes.at(-1)?.v).toBe(target);
+  expect(writes.length).toBeGreaterThan(1); // the drag is heard while it happens
+  expect(writes.length).toBeLessThanOrEqual(10); // not one write per step: at most one per 40 ms
+  for (let i = 1; i < writes.length; i++) expect(writes[i].t - writes[i - 1].t).toBeGreaterThanOrEqual(30);
   expect(errors).toEqual([]);
 });
 

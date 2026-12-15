@@ -61,7 +61,9 @@ function fillPorts(): void {
     'midiStatus',
     o.length
       ? `Verbonden. Uitgangen: ${o.map((p) => p.name).join(', ')}. Ingangen: ${i.map((p) => p.name).join(', ') || 'geen'}.`
-      : 'De browser heeft MIDI, maar ziet geen enkel MIDI-apparaat. Controleer: (1) USB-kabel in de USB-poort van de Stage en de Stage aan, (2) sluit programma\'s die de poort kunnen vasthouden (Rig Manager, DAW, andere MIDI-apps) en klik dan opnieuw op "MIDI verbinden", (3) herstart Chrome na het aansluiten. Alleen DIN-MIDI? Dan heb je een USB-MIDI-interface nodig; kies die hier.',
+      : APP
+        ? 'De app ziet geen enkel MIDI-apparaat. Controleer: (1) USB-kabel in de USB-poort van de Stage en de Stage aan (bij Lightning via de camera-adapter), (2) tik dan opnieuw op "Verbind MIDI", (3) helpt dat niet: sluit de app helemaal af en open de app opnieuw. Alleen DIN-MIDI? Dan heb je een USB-MIDI-interface nodig; kies die hier.'
+        : 'De browser heeft MIDI, maar ziet geen enkel MIDI-apparaat. Controleer: (1) USB-kabel in de USB-poort van de Stage en de Stage aan, (2) sluit programma\'s die de poort kunnen vasthouden (Rig Manager, DAW, andere MIDI-apps) en klik dan opnieuw op "MIDI verbinden", (3) herstart Chrome na het aansluiten. Alleen DIN-MIDI? Dan heb je een USB-MIDI-interface nodig; kies die hier.',
     o.length ? 'ok' : 'err',
   );
   $('outSel').innerHTML = o.map((p) => `<option value="${esc(p.id)}">${esc(p.name || '?')}</option>`).join('') || '<option value="">geen</option>';
@@ -351,9 +353,14 @@ async function prepareTarget(): Promise<string> {
 // is asked first, on the input the rig was confirmed on, and another name or no answer stops live editing. Writes
 // that arrive meanwhile are held, the newest value per parameter. With the position or performance-name methods the
 // app cannot ask the Stage which slot is active, so live editing is not offered there.
+// Writes also go out at most every LIVE_GAP_MS, the newest value per parameter (#29): a knob drag gives a value per
+// pixel, and a write for each would flood the Stage's MIDI input. The last value of a drag always goes out.
 const CONFIRM_MS = 2000;
+const LIVE_GAP_MS = 40;
 const heldWrites = new Map<number, { page: number; num: number; x: number }>();
 let confirmingLive = false;
+let lastLiveFlush = 0;
+let liveTimer: ReturnType<typeof setTimeout> | undefined;
 const LIVE_NEEDS_NAME = 'Live sturen kan alleen als de app de rignaam kan uitlezen. Zonder rignaam stuur je met "Stuur naar rig": dat controleert eerst de positie.';
 
 function liveWrite(page: number, num: number, x: number): void {
@@ -365,11 +372,16 @@ function liveWrite(page: number, num: number, x: number): void {
     return;
   }
   heldWrites.set(address(page, num), { page, num, x });
-  void flushLiveWrites();
+  if (liveTimer) return; // the next flush takes the newest value
+  liveTimer = setTimeout(() => {
+    liveTimer = undefined;
+    void flushLiveWrites();
+  }, Math.max(0, lastLiveFlush + LIVE_GAP_MS - Date.now()));
 }
 
 async function flushLiveWrites(): Promise<void> {
   if (confirmingLive) return; // the running check sends the held writes
+  if (!heldWrites.size) return;
   if (!confirmed || Date.now() - confirmed.at > CONFIRM_MS) {
     confirmingLive = true;
     let ok = false;
@@ -390,6 +402,7 @@ async function flushLiveWrites(): Promise<void> {
   }
   const writes = [...heldWrites.values()];
   heldWrites.clear();
+  lastLiveFlush = Date.now();
   try {
     for (const w of writes) write(w.page, w.num, w.x);
   } catch (e) {
@@ -666,6 +679,14 @@ async function scan(): Promise<void> {
 
 // ---------- Diagnosis: walks through every possible cause and says what is wrong ----------
 
+
+/** What to check when the Stage gives no answer or no port: shown by the diagnosis. */
+function checklist(add: (ok: boolean | null, text: string) => void): void {
+  const here = APP ? 'de app' : 'Chrome';
+  add(null, `RICHTINGTEST: zet de Stage in Performance mode en draai aan een knop of wissel van rig op de Stage zelf, met de MIDI-monitor open. Verschijnt er niets, dan komt er via USB niets van de Stage naar ${here}. Scan daarna rigs van performance 0 tot en met 0: wisselt de Stage van rig, dan werkt de richting ${here} naar Stage wel.`);
+  add(null, 'CHECKLIST:\n  1. Profiler OS 10.2 of nieuwer op de Stage (System > OS-versie). Daaronder kan de USB-poort geen MIDI.\n  2. Kabel in de USB-B-poort (vierkante, "computer"-poort), niet in de platte USB-A-poort.\n  3. Rig Manager, DAW en andere MIDI-apps helemaal sluiten (ook in het systeemvak). Op Windows kan maar één programma tegelijk de Kemper-poort gebruiken. Daarna ' + (APP ? 'de app helemaal afsluiten en opnieuw openen' : 'Chrome herstarten') + '.\n  4. Op de Stage bij System > MIDI Settings: Device ID op Omni of 1.\n  5. Werkt het via een MIDI-interface (DIN)? Dan moeten zowel MIDI IN als MIDI OUT van de Stage aangesloten zijn.');
+}
+
 async function diagnose(): Promise<void> {
   const st = 'midiStatus';
   const L: string[] = [];
@@ -713,6 +734,7 @@ async function diagnose(): Promise<void> {
     add(i.length > 0, 'Ingangen: ' + (i.map((p) => p.name).join(', ') || 'geen'));
     if (!o.length || !i.length) {
       add(false, 'Geen Kemper-poort zichtbaar. Zie de checklist hieronder (OS-versie, USB-B-poort, Rig Manager sluiten).');
+      checklist(add);
       return;
     }
     if (!o.some((p) => /kemper|profiler/i.test(p.name ?? ''))) {
@@ -772,22 +794,16 @@ async function diagnose(): Promise<void> {
         : 'Rigwissels: nog geen melding van de Stage gezien. Zet op de Stage UI to MIDI aan, dan ziet ToneMatch ook een wissel met een voetschakelaar meteen. Zonder die melding vraagt ToneMatch bij live sturen elke 2 seconden de rignaam opnieuw.');
       return;
     }
-    if (i.length) {
+    // the fallback needs the Stage to send something back; with nothing at all it would only fail later
+    if (other) {
       nameMethod = { key: 'pos' };
       store.set('nameMethod', nameMethod);
       add(true, 'TERUGVAL INGESTELD: je Stage stuurt wel MIDI terug maar geen rignaam. De app herkent de actieve rig nu aan performance en slot. Zet op de Stage UI to MIDI aan, dan ziet de app ook als je zelf van rig wisselt. Klik bij Rig kiezen op Scan rigs voor de lijst op nummer.');
       setStatus(st, 'Verbinding werkt in twee richtingen. Rignamen zijn niet uit te lezen, dus de app werkt met performance en slot.', 'ok');
       return;
     }
-    setStatus(
-      st,
-      other
-        ? 'Er komt wel MIDI binnen, maar geen antwoord op de SysEx-vraag. Zie de checklist in de diagnose.'
-        : 'Er komt helemaal niets terug van de Stage. Zie de checklist in de diagnose.',
-      'err',
-    );
-    add(null, 'RICHTINGTEST: zet de Stage in Performance mode en draai aan een knop of wissel van rig op de Stage zelf, met de MIDI-monitor open. Verschijnt er niets, dan komt er via USB niets van de Stage naar Chrome. Scan daarna rigs van performance 0 tot en met 0: wisselt de Stage van rig, dan werkt de richting Chrome naar Stage wel.');
-    add(null, 'CHECKLIST:\n  1. Profiler OS 10.2 of nieuwer op de Stage (System > OS-versie). Daaronder kan de USB-poort geen MIDI.\n  2. Kabel in de USB-B-poort (vierkante, "computer"-poort), niet in de platte USB-A-poort.\n  3. Rig Manager, DAW en andere MIDI-apps helemaal sluiten (ook in het systeemvak). Op Windows kan maar één programma tegelijk de Kemper-poort gebruiken. Daarna Chrome herstarten.\n  4. Op de Stage bij System > MIDI Settings: Device ID op Omni of 1.\n  5. Werkt het via een MIDI-interface (DIN)? Dan moeten zowel MIDI IN als MIDI OUT van de Stage aangesloten zijn.');
+    setStatus(st, 'Er komt helemaal niets terug van de Stage. Zie de checklist in de diagnose.', 'err');
+    checklist(add);
   } catch (e) {
     setStatus(st, (e as Error).message, 'err');
   } finally {
@@ -894,7 +910,8 @@ export function initKemper(): void {
       access = await navigator.requestMIDIAccess({ sysex: true });
       access.onstatechange = fillPorts;
       fillPorts();
-      setStatus('midiStatus', 'Verbonden. Kies de Kemper-uitgang.', 'ok');
+      // with no output, fillPorts' own status says what to check: "Verbonden" would hide it
+      if (access.outputs.size) setStatus('midiStatus', 'Verbonden. Kies de Kemper-uitgang.', 'ok');
     } catch (e) {
       setStatus('midiStatus', 'MIDI geweigerd of niet beschikbaar: ' + (e as Error).message, 'err');
     }
